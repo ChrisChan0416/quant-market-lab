@@ -13,6 +13,7 @@ does not need to make cross-origin requests directly:
 * ``/api/llm/status``    whether the LLM is configured; ``?ping=1`` makes a test call
 * ``/api/market-sentiment``  fear & greed readings for US / HK / A-shares (market_sentiment.py)
 * ``/api/market-news``   today's top-10 market news + news-based market sentiment (market_news.py)
+* ``/api/etf-footprint`` head CSI 300 ETFs / CSI 300 tradable market cap -- state-holding proxy (etf_footprint.py)
 
 Only the Python standard library is required. If ``curl_cffi`` is installed
 (``pip3 install curl_cffi``) it is used for Yahoo requests, because Yahoo is
@@ -38,6 +39,7 @@ from urllib.request import HTTPCookieProcessor, HTTPSHandler, Request, build_ope
 
 import fundamentals_providers
 import market_news
+import etf_footprint
 import market_sentiment
 import news_sentiment
 
@@ -67,7 +69,8 @@ FUNDAMENTALS_TTL = 6 * 3600
 SENTIMENT_TTL = 30 * 60
 MARKET_TTL = 15 * 60
 MARKET_NEWS_TTL = 30 * 60
-MARKET_LOCKS = {"sentiment": threading.Lock(), "news": threading.Lock()}
+FOOTPRINT_TTL = 60 * 60
+MARKET_LOCKS = {"sentiment": threading.Lock(), "news": threading.Lock(), "footprint": threading.Lock()}
 
 
 def yahoo_ssl_context():
@@ -444,7 +447,7 @@ class QuantScopeHandler(SimpleHTTPRequestHandler):
         parsed = urlparse(self.path)
         query = parse_qs(parsed.query)
         if parsed.path == "/api/health":
-            self.send_json({"ok": True, "service": "quant-scope", "version": "2.5", "http_backend": YAHOO.backend,
+            self.send_json({"ok": True, "service": "quant-scope", "version": "2.6", "http_backend": YAHOO.backend,
                             "llm": news_sentiment.public_config()})
             return
         if parsed.path == "/api/chart":
@@ -464,6 +467,9 @@ class QuantScopeHandler(SimpleHTTPRequestHandler):
             return
         if parsed.path == "/api/market-news":
             self.market(query, "news")
+            return
+        if parsed.path == "/api/etf-footprint":
+            self.market(query, "footprint")
             return
         if parsed.path == "/api/llm/status":
             ping = query.get("ping", ["0"])[0] == "1"
@@ -554,7 +560,7 @@ class QuantScopeHandler(SimpleHTTPRequestHandler):
         """Market-wide sentiment / top news. One computation at a time per kind; results cached."""
         refresh = query.get("refresh", ["0"])[0] == "1"
         cache_key = ("market", kind)
-        ttl = MARKET_TTL if kind == "sentiment" else MARKET_NEWS_TTL
+        ttl = {"sentiment": MARKET_TTL, "news": MARKET_NEWS_TTL, "footprint": FOOTPRINT_TTL}[kind]
         cached = CACHE.get(cache_key)
         if cached and not refresh and time.time() - cached[0] < ttl:
             self.send_bytes(cached[1], "application/json")
@@ -568,6 +574,9 @@ class QuantScopeHandler(SimpleHTTPRequestHandler):
                 if kind == "sentiment":
                     data = market_sentiment.compute_market_sentiment(get_json=YAHOO.get_json)
                     ok = bool(data.get("regions"))
+                elif kind == "footprint":
+                    data = etf_footprint.compute_footprint()
+                    ok = bool(data.get("series"))
                 else:
                     data = market_news.compute_market_news()
                     ok = data.get("status") in ("ok", "partial", "heuristic", "no_news")
@@ -633,7 +642,7 @@ class QuantScopeHandler(SimpleHTTPRequestHandler):
 
 if __name__ == "__main__":
     server = ThreadingHTTPServer((HOST, PORT), QuantScopeHandler)
-    print(f"QuantScope 2.5 running at http://{HOST}:{PORT}")
+    print(f"QuantScope 2.6 running at http://{HOST}:{PORT}")
     llm = news_sentiment.public_config()
     print(f"News sentiment LLM: {llm['model']} @ {llm['host']}" if llm["configured"] else "News sentiment LLM: not configured (create soclaas.env, see README)")
     print("Fundamentals: SEC EDGAR (US) · Eastmoney F10 (A-shares, HK) · Yahoo fallback"

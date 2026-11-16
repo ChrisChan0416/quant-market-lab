@@ -159,6 +159,17 @@
           <div class="china-index-note">覆盖上证综指、沪深300、上证50、中证500/1000、深证成指、创业板指与科创50；输入 6 位 A 股代码时，系统会按常见交易所规则自动补全 .SS / .SZ。</div>
         </section>
 
+        <section class="panel footprint-panel" id="footprintPanel">
+          <div class="panel-topline"><span>国家队持仓代理 / CSI 300 ETF FOOTPRINT</span><span class="fp-actions"><span class="plan-tag" id="fpStatus">等待数据</span><span class="range-tabs fp-range" id="fpRange"><button data-range="6m">6M</button><button data-range="1y">1Y</button><button class="active" data-range="all">全部</button></span><button type="button" class="ghost-btn" id="fpRefresh" title="重新读取最新份额与流通市值">↻ 刷新</button></span></div>
+          <div class="fp-kpis" id="fpKpis"></div>
+          <div class="fp-chart-title">头部沪深300 ETF 市值 ÷ 沪深300 流通市值</div>
+          <div class="fp-chart" id="fpRatioChart"></div>
+          <div class="fp-chart-title">每周净申购（亿元，四只合计）</div>
+          <div class="fp-chart" id="fpFlowChart"></div>
+          <div class="fp-table" id="fpTable"></div>
+          <div class="valuation-note" id="fpNote"></div>
+        </section>
+
         <section class="panel market-board-panel">
           <div class="panel-topline"><span>六地市场热榜 / MARKET BOARD</span><span class="pulse-date" id="marketBoardDate">等待更新</span></div>
           <div class="market-board-intro">港、新、美、日、韩、中六地：热门股来自预置的高流动性代表观察池，分类板块为池内股票的等权日涨跌代理。</div>
@@ -400,6 +411,7 @@
     <script src="panels.js"></script>
     <script src="sentiment.js"></script>
     <script src="market.js"></script>
+    <script src="footprint.js"></script>
     <script src="snapshot.js"></script>
     <script src="app.js"></script>
   </body>

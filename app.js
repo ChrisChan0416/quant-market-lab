@@ -851,4 +851,5 @@ bindValuationControls();
 $('#refreshButton').addEventListener('click', () => loadApp());
 loadMarketBoard();
 if (window.QSMarket) QSMarket.init();
+if (window.QSFootprint) QSFootprint.init();
 loadApp();
