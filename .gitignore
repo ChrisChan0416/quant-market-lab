@@ -1,15 +1,12 @@
-# secrets — never commit (copy the *.example files instead)
+# secrets and personal settings — never commit
 soclaas.env
 datasources.env
 *.env
 !*.env.example
-
-# local data, caches and logs
+# local data, caches, logs, exports and backups
 data/
-__pycache__/
-*.pyc
-*.log
-.DS_Store
-
-# local version backups
+exports/
 backup-*/
+__pycache__/
+.DS_Store
+soclaas_check.log

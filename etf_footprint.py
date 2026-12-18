@@ -37,6 +37,7 @@ from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from urllib.request import Request, urlopen
 
+import cn_sources
 import news_sentiment as ns
 
 ROOT = Path(__file__).resolve().parent
@@ -53,6 +54,18 @@ ETFS = [
     {"code": "159919", "secid": "0.159919", "name": "嘉实沪深300ETF", "short": "嘉实", "exchange": "SZSE"},
 ]
 SSE_CODES = [e["code"] for e in ETFS if e["exchange"] == "SSE"]
+# 159919 quarter-end total shares (亿份) from the fund's quarterly reports (Eastmoney fund archive, read 2026-12-04)
+REPORT_SHARES = {"159919": [
+    ("2021-12-31", 45.97), ("2022-03-31", 41.72), ("2022-06-30", 42.24), ("2022-09-30", 47.27), ("2022-12-31", 53.28),
+    ("2023-03-31", 52.46), ("2023-06-30", 53.47), ("2023-09-30", 81.52), ("2023-12-31", 115.95), ("2024-03-31", 287.14),
+    ("2024-06-30", 286.67), ("2024-09-30", 389.22), ("2024-12-31", 379.04), ("2025-03-31", 368.76), ("2025-06-30", 412.41),
+    ("2025-09-30", 408.07), ("2025-12-31", 408.19), ("2026-03-31", 199.65), ("2026-06-30", 69.39), ("2026-09-30", 68.66)]}
+
+
+def today_cn(now: float) -> date:
+    return datetime.fromtimestamp(now, timezone(timedelta(hours=8))).date()
+
+
 # Public announcements of state ETF buying (dates of the announcements)
 EVENTS = [
     {"date": "2023-10-23", "label": "中央汇金宣布买入 ETF"},
@@ -76,6 +89,8 @@ def http_get(url: str, headers: dict | None = None, timeout: float = 15) -> byte
     base = {"User-Agent": ns.BROWSER_UA, "Accept": "*/*", "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8"}
     if "sse.com.cn" in url:
         base["Referer"] = "https://www.sse.com.cn/"  # the SSE query service rejects requests without it
+    elif "fundf10.eastmoney.com" in url:
+        base["Referer"] = "https://fundf10.eastmoney.com/"  # answers 404 without it (seen 2026-12)
     request = Request(url, headers={**base, **(headers or {})})
     with urlopen(request, timeout=timeout, context=ns._news_ssl_context()) as response:
         return response.read()
@@ -133,6 +148,13 @@ def report_shares(code: str, get=http_get) -> list[tuple[str, float]]:
 
 
 def kline_closes(secid: str, beg: str, get=http_get) -> dict[str, float]:
+    """Unadjusted daily closes: Tencent Finance first, Eastmoney second (v2.7)."""
+    try:
+        data = cn_sources.tx_kline(secid, cn_sources.MAX_COUNT, adjust=False, beg=beg, get=lambda url: _json(get(url)))
+        if data["close"]:
+            return dict(zip(data["dates"], data["close"]))
+    except Exception:  # noqa: BLE001 - fall back to Eastmoney
+        pass
     data = (_json(get(KLINE_URL.format(secid=secid, beg=beg.replace("-", "")))) or {}).get("data") or {}
     out = {}
     for row in data.get("klines") or []:
@@ -157,13 +179,25 @@ def csindex_closes(beg: str, end: str, get=http_get) -> dict[str, float]:
     return out
 
 
-def index_snapshot(get=http_get) -> tuple[float, float]:
-    """(tradable market cap in yuan, index level) right now."""
-    data = (_json(get(SNAP_URL.format(secid=INDEX_SECID))) or {}).get("data") or {}
-    mcap, level = _num(data.get("f117")), _num(data.get("f43"))
-    if not mcap or not level:
-        raise RuntimeError("东方财富沪深300快照缺少流通市值")
-    return mcap, level / 100
+def index_snapshot(get=http_get) -> tuple[float, float, str | None]:
+    """(tradable market cap in yuan, index level, quote date) right now: Tencent first, Eastmoney second."""
+    errors = []
+    try:
+        q = cn_sources.tx_quote(INDEX_SECID, get=lambda url: _json(get(url)))
+        if q.get("floatCap") and q.get("price"):
+            return q["floatCap"], q["price"], q.get("date")
+        errors.append("腾讯财经快照缺少流通市值")
+    except Exception as exc:  # noqa: BLE001
+        errors.append(f"腾讯：{exc}")
+    try:
+        data = (_json(get(SNAP_URL.format(secid=INDEX_SECID))) or {}).get("data") or {}
+        mcap, level = _num(data.get("f117")), _num(data.get("f43"))
+        if mcap and level:
+            return mcap, level / 100, None
+        errors.append("东方财富快照缺少流通市值")
+    except Exception as exc:  # noqa: BLE001
+        errors.append(f"东方财富：{exc}")
+    raise RuntimeError("；".join(errors))
 
 
 # --------------------------------------------------------------------------------------------- storage
@@ -255,6 +289,10 @@ def percentile(values: list[float], x: float) -> float | None:
 
 
 # --------------------------------------------------------------------------------------------- pipeline
+def retry_pause() -> None:
+    time.sleep(0.8)
+
+
 def compute_footprint(get=http_get, db_path=None, now: float | None = None, start: str = START) -> dict:
     now = now or time.time()
     errors: list[str] = []
@@ -272,10 +310,11 @@ def compute_footprint(get=http_get, db_path=None, now: float | None = None, star
                 if err:
                     errors.append(err)
                 con.executemany("INSERT OR REPLACE INTO prices VALUES (?,?,?)", [(code, d, c) for d, c in closes.items()])
-        if not _prices(con, INDEX_CODE):
+        index_last = max(_prices(con, INDEX_CODE) or {"": 0})
+        if (today_cn(now) - _d(index_last)).days > 4 if index_last else True:   # every price source failed or lags
             try:
                 end = datetime.fromtimestamp(now, timezone(timedelta(hours=8))).strftime("%Y-%m-%d")
-                closes = csindex_closes(start, end, get)
+                closes = csindex_closes(index_last or start, end, get)
                 con.executemany("INSERT OR REPLACE INTO prices VALUES (?,?,?)", [(INDEX_CODE, d, c) for d, c in closes.items()])
             except Exception as exc:  # noqa: BLE001
                 errors.append(f"中证指数公司：{exc}")
@@ -289,21 +328,35 @@ def compute_footprint(get=http_get, db_path=None, now: float | None = None, star
         samples = sample_dates(trading)
         fetched = dict(con.execute("SELECT date, n FROM sse_fetched").fetchall())
         today = datetime.fromtimestamp(now, timezone(timedelta(hours=8))).date()
-        todo = [d for d in samples if d not in fetched or (fetched[d] == 0 and (today - _d(d)).days <= 5)]
+        # an empty answer for a recent date is retried (the SSE publishes T+1; a dropped request also looks empty)
+        todo = [d for d in samples if d not in fetched or (fetched[d] == 0 and (today - _d(d)).days <= 45)]
 
         def fetch_sse(d):
             try:
                 return d, sse_shares(d, get), None
             except Exception as exc:  # noqa: BLE001
                 return d, None, str(exc)
-        failures = 0
+        failed: list[str] = []
+
+        def keep(d, shares):
+            con.executemany("INSERT OR REPLACE INTO sse_shares VALUES (?,?,?)", [(d, c, s) for c, s in shares.items()])
+            con.execute("INSERT OR REPLACE INTO sse_fetched VALUES (?,?,?)", (d, len(shares), now))
         with ThreadPoolExecutor(WORKERS) as pool:
             for d, shares, err in pool.map(fetch_sse, todo):
                 if shares is None:
-                    failures += 1
-                    continue
-                con.executemany("INSERT OR REPLACE INTO sse_shares VALUES (?,?,?)", [(d, c, s) for c, s in shares.items()])
-                con.execute("INSERT OR REPLACE INTO sse_fetched VALUES (?,?,?)", (d, len(shares), now))
+                    failed.append(d)
+                else:
+                    keep(d, shares)
+        # v2.9: the SSE query service drops some parallel requests; retry those dates once, one at a time
+        failures = 0
+        for i, d in enumerate(failed):
+            if i:
+                retry_pause()
+            d, shares, err = fetch_sse(d)
+            if shares is None:
+                failures += 1
+            else:
+                keep(d, shares)
         con.commit()
         if failures:
             errors.append(f"上交所 ETF 规模：{failures}/{len(todo)} 个日期获取失败，下次刷新会重试")
@@ -312,11 +365,17 @@ def compute_footprint(get=http_get, db_path=None, now: float | None = None, star
         for etf in ETFS:
             if etf["exchange"] != "SZSE":
                 continue
+            # published quarter-end shares ship with the code, so a failing fund-archive request no longer cuts
+            # the history; the live fetch only adds newer quarters
+            con.executemany("INSERT OR IGNORE INTO share_anchor VALUES (?,?,?,?)",
+                            [(etf["code"], d, round(v * 1e8), "report") for d, v in REPORT_SHARES.get(etf["code"], [])])
             try:
                 con.executemany("INSERT OR IGNORE INTO share_anchor VALUES (?,?,?,?)",
                                 [(etf["code"], d, s, "report") for d, s in report_shares(etf["code"], get)])
             except Exception as exc:  # noqa: BLE001
-                errors.append(f"{etf['code']} 季报份额：{exc}")
+                last_known = max((d for d, _ in REPORT_SHARES.get(etf["code"], [])), default="")
+                if (today - _d(last_known)).days > 135 if last_known else True:   # a newer quarterly report is due
+                    errors.append(f"{etf['code']} 最新季报份额获取失败（{exc}），暂用 {last_known or '—'} 及深交所快照")
             try:
                 snap = szse_current(etf["code"], get)
                 if snap:
@@ -324,8 +383,10 @@ def compute_footprint(get=http_get, db_path=None, now: float | None = None, star
             except Exception as exc:  # noqa: BLE001
                 errors.append(f"深交所 {etf['code']} 规模：{exc}")
         try:
-            mcap, level = index_snapshot(get)
-            con.execute("INSERT OR REPLACE INTO float_anchor VALUES (?,?,?,?)", (trading[-1], mcap, level, now))
+            mcap, level, quote_day = index_snapshot(get)
+            # label the anchor with the quote's own date: when the kline source lags, trading[-1] is an older day
+            # whose close does not match this level (the v2.6 bug that skewed late-Nov ratios)
+            con.execute("INSERT OR REPLACE INTO float_anchor VALUES (?,?,?,?)", (quote_day or trading[-1], mcap, level, now))
         except Exception as exc:  # noqa: BLE001
             errors.append(f"沪深300 流通市值快照：{exc}")
         con.commit()
@@ -363,6 +424,9 @@ def compute_footprint(get=http_get, db_path=None, now: float | None = None, star
                                "idx": index_closes[d], "shares": shares, "aumBy": aum})
         if not series:
             raise RuntimeError("份额与行情无法对齐")
+        lag = (today_cn(now) - _d(series[-1]["d"])).days
+        if lag > 5:
+            errors.append(f"最新数据停在 {series[-1]['d']}（{lag} 天前）：行情或上交所份额没有更新，稍后点“刷新”重试")
 
         return summarize(series, f_anchors, anchors, errors, now, start, len(todo) - failures)
     finally:
@@ -441,7 +505,9 @@ def summarize(series, f_anchors, anchors, errors, now, start, fetched) -> dict:
         "floatMcap": last["fm"],
         "net": {"w4": window_flow(series, 28), "w13": window_flow(series, 91), "y1": window_flow(series, 365)},
         "etfs": etfs,
-        "series": [{"d": p["d"], "r": p["r"], "aum": p["aum"], "fm": p["fm"]} for p in series],
+        # v2.8: idx (CSI 300 close) and per-ETF shares (亿份) feed the period-analysis panel
+        "series": [{"d": p["d"], "r": p["r"], "aum": p["aum"], "fm": p["fm"], "idx": round(p["idx"], 2),
+                    "sh": {c: round(v / 1e8, 2) for c, v in p["shares"].items()}} for p in series],
         "weekly": weeks,
         "events": EVENTS,
         "anchors": {"float": [a[0] for a in f_anchors], "szse": {c: [d for d, _ in v][-3:] for c, v in anchors.items()}},

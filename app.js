@@ -114,7 +114,7 @@ const GLOBAL_ASSETS = [
   { symbol: 'BTC-USD', name: '比特币', short: 'BTC', color: '#ffbd67', kind: 'crypto', unit: 'USD', icon: '₿' },
   { symbol: 'CL=F', name: 'WTI 原油期货', short: 'CL=F', color: '#8eb5ff', kind: 'future', unit: 'USD/bbl', icon: '◒', contractMultiplier: 1000 },
   { symbol: 'BZ=F', name: '布伦特原油期货', short: 'BZ=F', color: '#7fa8f4', kind: 'future', unit: 'USD/bbl', icon: '◒', contractMultiplier: 1000 },
-  { symbol: 'XAUUSD=X', name: '伦敦金（LBMA AM）', short: 'XAU', color: '#ffe097', kind: 'spot', unit: 'USD/oz', icon: 'Au' },
+  { symbol: 'XAUUSD=X', name: '伦敦金现货', short: 'XAU', color: '#ffe097', kind: 'spot', unit: 'USD/oz', icon: 'Au' },
   { symbol: 'GC=F', name: '纽约金期货', short: 'GC=F', color: '#ffcb65', kind: 'future', unit: 'USD/oz', icon: 'Au', contractMultiplier: 100 },
   { symbol: '^VIX', name: 'VIX 恐慌指数', short: 'VIX', color: '#ff7d9a', kind: 'index', unit: '点', icon: 'V' },
 ];
@@ -211,13 +211,27 @@ function singaporeDateLabel() {
   return new Intl.DateTimeFormat('zh-SG', { timeZone: 'Asia/Singapore', year: 'numeric', month: 'short', day: 'numeric' }).format(new Date());
 }
 
+// v2.9: everyday names and bare codes -> Yahoo symbols. Only words that are not themselves US tickers are aliased
+// (e.g. GOLD, BTC and ETH are listed US tickers, so they are left alone).
+const SYMBOL_ALIASES = {
+  DBS: 'D05.SI', OCBC: 'O39.SI', UOB: 'U11.SI', SINGTEL: 'Z74.SI', STI: '^STI', SPX: '^GSPC', 'S&P500': '^GSPC', NDX: '^NDX', DJI: '^DJI', DOW: '^DJI',
+  HSI: '^HSI', HSTECH: 'HSTECH.HK', VIX: '^VIX', N225: '^N225', NIKKEI: '^N225', KOSPI: '^KS11', CSI300: '000300.SS', HS300: '000300.SS',
+  '沪深300': '000300.SS', '上证指数': '000001.SS', '上证': '000001.SS', '深证成指': '399001.SZ', '创业板指': '399006.SZ', '科创50': '000688.SS', '恒生指数': '^HSI', '恒指': '^HSI', '恒生科技': 'HSTECH.HK',
+  '茅台': '600519.SS', '贵州茅台': '600519.SS', '五粮液': '000858.SZ', '宁德时代': '300750.SZ', '比亚迪': '002594.SZ', '中国平安': '601318.SS', '招商银行': '600036.SS',
+  '腾讯': '0700.HK', '腾讯控股': '0700.HK', '阿里': '9988.HK', '阿里巴巴': '9988.HK', '美团': '3690.HK', '小米': '1810.HK', '京东': '9618.HK', '中芯国际': '0981.HK', '港交所': '0388.HK',
+  '苹果': 'AAPL', '英伟达': 'NVDA', '微软': 'MSFT', '特斯拉': 'TSLA', '谷歌': 'GOOGL', '亚马逊': 'AMZN', '星展': 'D05.SI', '华侨银行': 'O39.SI', '大华银行': 'U11.SI',
+  '黄金': 'XAUUSD=X', '伦敦金': 'XAUUSD=X', '纽约金': 'GC=F', '原油': 'CL=F', '布伦特': 'BZ=F', '比特币': 'BTC-USD', '以太坊': 'ETH-USD',
+};
 function normalizeSymbol(value) {
-  const upper = value.trim().toUpperCase();
+  const raw = String(value || '').trim(); const upper = raw.toUpperCase().replace(/\s+/g, '');
+  if (SYMBOL_ALIASES[upper] || SYMBOL_ALIASES[raw]) return SYMBOL_ALIASES[upper] || SYMBOL_ALIASES[raw];
   if (/^\d{6}$/.test(upper)) {
     if (upper.startsWith('6') || upper.startsWith('68') || upper.startsWith('5')) return `${upper}.SS`;
     if (upper.startsWith('4') || upper.startsWith('8')) return `${upper}.BJ`;
     return `${upper}.SZ`;
   }
+  // bare Hong Kong codes: 700 / 0700 / 00700 -> 0700.HK, 09988 -> 9988.HK (Yahoo uses four digits)
+  if (/^\d{1,5}$/.test(upper) && Number(upper) > 0) return `${String(Number(upper)).padStart(4, '0')}.HK`;
   return upper;
 }
 
@@ -238,7 +252,8 @@ function loadUserData() {
   try {
     const savedWatchlist = JSON.parse(localStorage.getItem(STORAGE_KEYS.watchlist) || 'null');
     const savedPositions = JSON.parse(localStorage.getItem(STORAGE_KEYS.positions) || 'null');
-    state.watchlist = Array.isArray(savedWatchlist) && savedWatchlist.length ? savedWatchlist : ['AAPL', '0700.HK', '9988.HK', 'TSLA'];
+    // v2.9: entries saved before the alias table (e.g. "DBS", "700") are mapped to their Yahoo symbols once
+    state.watchlist = Array.isArray(savedWatchlist) && savedWatchlist.length ? [...new Set(savedWatchlist.map((s) => normalizeSymbol(String(s))).filter(Boolean))] : ['AAPL', '0700.HK', '9988.HK', 'TSLA'];
     state.positions = Array.isArray(savedPositions) ? savedPositions : [];
   } catch (error) {
     state.watchlist = ['AAPL', '0700.HK', '9988.HK', 'TSLA']; state.positions = [];
@@ -556,7 +571,7 @@ function mockPayload(symbol, range = '1y') {
 
 async function fetchPayload(symbol, range, options = {}) {
   try {
-    const endpoint = symbol === 'XAUUSD=X' ? `/api/lbma?range=${range}` : `/api/chart?symbol=${encodeURIComponent(symbol)}&range=${range}`;
+    const endpoint = symbol === 'XAUUSD=X' ? `/api/gold?range=${range}` : `/api/chart?symbol=${encodeURIComponent(symbol)}&range=${range}`;
     const response = await fetch(endpoint);
     if (!response.ok) throw new Error('行情接口暂不可用');
     const json = await response.json(); return parsePayload(json, symbol);
@@ -637,19 +652,29 @@ function valuationAdviceSuffix(analysis) {
   return ` 估值偏离 ${c.upside >= 0 ? '+' : ''}${(c.upside * 100).toFixed(0)}%（模型可靠度 ${Math.round(c.reliability * 100)}%）。`;
 }
 
-async function loadSentiment(symbol, requestId, refresh = false) {
+async function loadSentiment(symbol, requestId, refresh = false, attempt = 0) {
   // v2.4: indices, futures, FX and crypto are scored too (server picks asset-specific queries and prompt)
-  QSSentiment.renderLoading(symbol);
+  // v2.9: 202 + pending = first scoring run still going (poll); cache.refreshing = new headlines being scored behind the shown result
+  if (!attempt) QSSentiment.renderLoading(symbol);
   const meta = state.current?.symbol === symbol ? state.current.meta || {} : {};
   const preset = isEquitySymbol(symbol) ? null : [...ALL_BENCHMARKS, ...GLOBAL_ASSETS].find((item) => item.symbol === symbol);
   const name = preset?.name || meta.longName || meta.shortName || '';
+  const again = (ms) => {
+    if (attempt < 30) { setTimeout(() => { if (requestId === state.currentRequestId) loadSentiment(symbol, requestId, false, attempt + 1); }, ms); return; }
+    if (!state.sentiment || state.sentiment.symbol !== symbol) QSSentiment.render({ error: true }, { message: 'SoCLaaS 响应很慢，新闻仍在后台打分。稍后点“重新抓取”查看结果（顶栏“数据源”里能看到 LLM 状态）。' });
+  };
+  const ctl = new AbortController(); const timer = setTimeout(() => ctl.abort(), 60000);
   try {
-    const response = await fetch(`/api/sentiment?symbol=${encodeURIComponent(symbol)}&name=${encodeURIComponent(name)}${refresh ? '&refresh=1' : ''}`);
+    const response = await fetch(`/api/sentiment?symbol=${encodeURIComponent(symbol)}&name=${encodeURIComponent(name)}${refresh ? '&refresh=1' : ''}`, { signal: ctl.signal });
     const json = await response.json(); if (requestId !== state.currentRequestId) return;
+    if (response.status === 202 && json.pending) { again(6000); return; }
     state.sentiment = json; QSSentiment.render(json, { payload: state.current });
+    if (json.cache?.refreshing) again(10000);
   } catch (error) {
-    if (requestId === state.currentRequestId) QSSentiment.render({ error: true }, { message: '新闻情绪接口不可用：请确认已用新版 server.py 重启 QuantScope。' });
-  }
+    if (requestId !== state.currentRequestId) return;
+    if (error.name === 'AbortError') { again(15000); return; }
+    QSSentiment.render({ error: true }, { message: '新闻情绪接口不可用：请确认已用新版 server.py 重启 QuantScope。' });
+  } finally { clearTimeout(timer); }
 }
 
 async function loadApp() {
@@ -674,6 +699,8 @@ async function loadApp() {
   runValuationAndCompose();
   renderBenchmarks(); renderChinaIndices(); renderGlobalAssets(); renderCurrent(); renderDailyAdvice();
   state.loading = false; $('#refreshButton').classList.remove('loading');
+  if (window.QSPeriod) QSPeriod.onCurrent();
+  if (window.QSCompare) QSCompare.onCurrent();
   loadSentiment(symbol, requestId);
   // fundamentals and peers arrive later; the verdict is recomputed when they do
   const fundamentals = await fundamentalsPromise; if (requestId !== state.currentRequestId) return;
@@ -823,7 +850,7 @@ async function loadMarketBoard() {
 }
 
 
-function setSymbol(symbol) { const normalized = normalizeSymbol(symbol); if (!normalized) return; if (!/^[A-Z0-9.^=_:-]{1,20}$/.test(normalized)) { showToast('请输入合法代码，例如 AAPL、600519 或 0700.HK'); return; } state.symbol = normalized; $('#symbolInput').value = normalized; $$('.market-nav-item, .asset-nav-item, .watch-item, .global-asset-card, [data-index-symbol]').forEach((item) => item.classList.toggle('active', item.dataset.symbol === normalized || item.dataset.globalSymbol === normalized || item.dataset.indexSymbol === normalized)); renderWatchlist(); loadApp(); }
+function setSymbol(symbol) { const normalized = normalizeSymbol(symbol); if (!normalized) return; if (!/^[A-Z0-9.^=_:-]{1,20}$/.test(normalized)) { showToast('请输入合法代码或名称，例如 AAPL、600519、700（港股）、DBS、茅台'); return; } state.symbol = normalized; $('#symbolInput').value = normalized; $$('.market-nav-item, .asset-nav-item, .watch-item, .global-asset-card, [data-index-symbol]').forEach((item) => item.classList.toggle('active', item.dataset.symbol === normalized || item.dataset.globalSymbol === normalized || item.dataset.indexSymbol === normalized)); renderWatchlist(); loadApp(); }
 function showToast(message) { const toast = $('#toast'); toast.textContent = message; toast.classList.add('show'); window.clearTimeout(showToast.timer); showToast.timer = window.setTimeout(() => toast.classList.remove('show'), 4200); }
 
 loadUserData(); renderWatchlist(); renderPositions();
@@ -846,10 +873,16 @@ $('#snapshotButton').addEventListener('click', (event) => {
   });
 });
 $$('[data-symbol]').forEach((button) => button.addEventListener('click', () => setSymbol(button.dataset.symbol)));
-$$('[data-range]').forEach((button) => button.addEventListener('click', () => { state.range = button.dataset.range; $$('[data-range]').forEach((item) => item.classList.toggle('active', item === button)); if (state.current) renderCurrent(); else loadApp(); }));
+// scoped to the price chart's own tabs: the footprint / period panels have data-range buttons of their own (v2.8 fix)
+$$('#rangeTabs [data-range]').forEach((button) => button.addEventListener('click', () => { state.range = button.dataset.range; $$('#rangeTabs [data-range]').forEach((item) => item.classList.toggle('active', item === button)); if (state.current) renderCurrent(); else loadApp(); }));
 bindValuationControls();
 $('#refreshButton').addEventListener('click', () => loadApp());
 loadMarketBoard();
 if (window.QSMarket) QSMarket.init();
 if (window.QSFootprint) QSFootprint.init();
+// v2.8 period analytics: reads the analysed symbol's 5y payload and app helpers instead of refetching
+if (window.QSPeriod) QSPeriod.init({ app: () => ({ symbol: state.symbol, current: state.current, longBenchmarks: state.longBenchmarks }), normalizeSymbol, primaryBenchmark, symbolLabel, rfFor, showToast });
+// v2.9 multi-asset comparison and data-source status
+if (window.QSCompare) QSCompare.init({ app: () => ({ symbol: state.symbol, current: state.current, longBenchmarks: state.longBenchmarks, watchlist: state.watchlist }), normalizeSymbol, primaryBenchmark, symbolLabel, rfFor, showToast });
+if (window.QSStatus) QSStatus.init();
 loadApp();

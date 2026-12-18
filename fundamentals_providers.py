@@ -157,11 +157,24 @@ def em_secid(symbol: str) -> list[str]:
     return [f"105.{us}", f"106.{us}", f"107.{us}"]
 
 
+_PUSH2 = {"down_until": 0.0}   # circuit breaker: skip Eastmoney push2 for 10 minutes after a connection failure
+
+
+def push2_json(url: str, timeout: float = 8):
+    if time.time() < _PUSH2["down_until"]:
+        raise RuntimeError("东方财富 push2 暂不可用（10 分钟内不再重试）")
+    try:
+        return http_json(url, timeout=timeout, retries=0)
+    except Exception:
+        _PUSH2["down_until"] = time.time() + 600
+        raise
+
+
 def em_quote(symbol: str) -> dict:
     fields = "f43,f57,f58,f84,f85,f116,f162,f164,f167"
     for secid in em_secid(symbol):
         try:
-            data = http_json(f"https://push2.eastmoney.com/api/qt/stock/get?secid={secid}&fltt=2&invt=2&fields={fields}", timeout=8)
+            data = push2_json(f"https://push2.eastmoney.com/api/qt/stock/get?secid={secid}&fltt=2&invt=2&fields={fields}")
         except Exception:  # noqa: BLE001
             continue
         d = (data or {}).get("data") or {}
@@ -169,6 +182,32 @@ def em_quote(symbol: str) -> dict:
         if price and price > 0:
             return {"price": price, "name": d.get("f58"), "totalShares": _num(d.get("f84")), "marketCap": _num(d.get("f116")),
                     "peTTM": _num(d.get("f164")), "pb": _num(d.get("f167"))}
+    return fallback_quote(symbol)
+
+
+def fallback_quote(symbol: str) -> dict:
+    """v2.7: Eastmoney push2 started closing connections from some networks. A / HK shares: Tencent Finance
+    (price, name, A-share total market cap); everything else: Yahoo chart meta (price only, the market cap is
+    then price x statement shares)."""
+    import cn_sources  # local import: cn_sources imports news_sentiment, which is heavier than this module needs
+    if cn_sources.tx_code(symbol):
+        try:
+            q = cn_sources.tx_quote(symbol, get=lambda url: http_json(url, timeout=8))
+            out = {"price": q["price"], "name": q.get("name")}
+            if q.get("totalCap"):
+                out["marketCap"] = q["totalCap"]
+                out["totalShares"] = q["totalCap"] / q["price"]
+            return out
+        except Exception:  # noqa: BLE001
+            pass
+    try:
+        url = f"https://query1.finance.yahoo.com/v8/finance/chart/{quote(symbol, safe='')}?range=5d&interval=1d"
+        meta = ((http_json(url, timeout=8).get("chart") or {}).get("result") or [{}])[0].get("meta") or {}
+        price = _num(meta.get("regularMarketPrice"))
+        if price and price > 0:
+            return {"price": price, "name": meta.get("longName") or meta.get("shortName")}
+    except Exception:  # noqa: BLE001
+        pass
     return {}
 
 
@@ -196,7 +235,7 @@ def em_fx(from_ccy: str, to_ccy: str):
         secid = EM_USD_CROSS.get(ccy)
         if secid:
             try:
-                v = _num((http_json(f"https://push2.eastmoney.com/api/qt/stock/get?secid={secid}&fltt=2&fields=f43", timeout=8).get("data") or {}).get("f43"))
+                v = _num((push2_json(f"https://push2.eastmoney.com/api/qt/stock/get?secid={secid}&fltt=2&fields=f43").get("data") or {}).get("f43"))
                 if v:
                     return 1 / v if ccy in ("EUR", "GBP") else v
             except Exception:  # noqa: BLE001
@@ -794,7 +833,7 @@ def free_fundamentals(symbol: str) -> tuple[dict | None, list[str]]:
     errors: list[str] = []
     key = f"fund_{symbol.upper()}"
     cached = cache_get(key)
-    if cached:
+    if cached and cached.get("price"):   # an entry saved while every quote source failed is rebuilt (v2.7)
         return cached, errors
     for name, fn in PROVIDERS[market_of(symbol)]:
         try:

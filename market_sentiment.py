@@ -34,6 +34,7 @@ from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import quote
 
+import cn_sources
 import news_sentiment as ns
 
 ROOT = Path(__file__).resolve().parent
@@ -112,6 +113,26 @@ def em_kline_any(secids: list[str], get=http_json) -> dict:
         except Exception as exc:  # noqa: BLE001
             last = exc
     raise RuntimeError(str(last))
+
+
+def kline(secids: list[str], lmt: int = LMT, get=http_json) -> dict:
+    """Daily klines: Tencent Finance first (v2.7 — Eastmoney push2his started dropping connections from some
+    networks), Eastmoney second. Same shape as em_kline."""
+    errors = []
+    for secid in secids:
+        try:
+            data = cn_sources.tx_kline(secid, lmt, get=get)
+            if len(data["close"]) >= MIN_WINDOW:
+                return data
+            errors.append(f"腾讯 {secid}: 历史太短")
+        except Exception as exc:  # noqa: BLE001
+            errors.append(f"腾讯 {secid}: {exc}")
+    for secid in secids:
+        try:
+            return em_kline(secid, lmt, get=get)
+        except Exception as exc:  # noqa: BLE001
+            errors.append(f"东财 {secid}: {exc}")
+    raise RuntimeError("；".join(errors[-2:]))
 
 
 def yahoo_series(symbol: str, get_json) -> dict:
@@ -364,11 +385,11 @@ def _fetch_all(jobs: dict, workers: int = 8) -> tuple[dict, list[str]]:
 
 
 def us_region(get=http_json, get_json=None, now=None) -> dict:
-    jobs = {"SPX": lambda: em_kline("100.SPX", get=get), "SPY": lambda: em_kline_any(["107.SPY", "105.SPY"], get=get),
-            "TLT": lambda: em_kline_any(["105.TLT", "107.TLT"], get=get), "HYG": lambda: em_kline_any(["107.HYG", "105.HYG"], get=get),
-            "IEF": lambda: em_kline_any(["105.IEF", "107.IEF"], get=get)}
+    jobs = {"SPX": lambda: kline(["100.SPX"], get=get), "SPY": lambda: kline(["107.SPY", "105.SPY"], get=get),
+            "TLT": lambda: kline(["105.TLT", "107.TLT"], get=get), "HYG": lambda: kline(["107.HYG", "105.HYG"], get=get),
+            "IEF": lambda: kline(["105.IEF", "107.IEF"], get=get)}
     for s in US_SECTORS:
-        jobs[s] = (lambda s=s: em_kline_any([f"107.{s}", f"105.{s}", f"106.{s}"], get=get))
+        jobs[s] = (lambda s=s: kline([f"107.{s}", f"105.{s}", f"106.{s}"], get=get))
     if get_json:
         jobs["VIX"] = lambda: yahoo_series("^VIX", get_json)
         jobs["VIX3M"] = lambda: yahoo_series("^VIX3M", get_json)
@@ -395,9 +416,9 @@ def us_region(get=http_json, get_json=None, now=None) -> dict:
 
 
 def hk_region(get=http_json, now=None) -> dict:
-    jobs = {"HSI": lambda: em_kline("100.HSI", get=get), "HSTECH": lambda: em_kline("124.HSTECH", get=get), "VHSI": lambda: em_kline("124.VHSI", get=get)}
+    jobs = {"HSI": lambda: kline(["100.HSI"], get=get), "HSTECH": lambda: kline(["124.HSTECH"], get=get), "VHSI": lambda: kline(["124.VHSI"], get=get)}
     for code in HK_LEADERS:
-        jobs[code] = (lambda code=code: em_kline(f"116.{code}", get=get))
+        jobs[code] = (lambda code=code: kline([f"116.{code}"], get=get))
     data, errors = _fetch_all(jobs)
     if "HSI" not in data:
         raise RuntimeError("恒生指数数据不可用：" + "; ".join(errors))
@@ -429,6 +450,13 @@ def cn_snapshot(get=http_json, today: str | None = None) -> dict:
             snap.update(up=up, down=down, flat=flat, upShare=up / (up + down), amount=amount)
     except Exception as exc:  # noqa: BLE001
         snap["error"] = f"涨跌家数：{exc}"
+    if "amount" not in snap:   # v2.7: turnover from Tencent when Eastmoney push2 is unreachable
+        try:
+            snap["amount"] = sum(cn_sources.tx_quote(c, get=get)["amount"] or 0 for c in ("1.000001", "0.399001")) or None
+            if snap["amount"] is None:
+                snap.pop("amount")
+        except Exception:  # noqa: BLE001
+            pass
     day = (today or datetime.now(timezone(timedelta(hours=8))).strftime("%Y%m%d")).replace("-", "")
     for kind, key in (("ZT", "limitUp"), ("DT", "limitDown")):
         try:
@@ -443,8 +471,8 @@ def cn_snapshot(get=http_json, today: str | None = None) -> dict:
 
 
 def cn_region(get=http_json, now=None) -> dict:
-    jobs = {"CSI300": lambda: em_kline("1.000300", get=get), "CSI1000": lambda: em_kline("1.000852", get=get),
-            "SH": lambda: em_kline("1.000001", get=get), "SZ": lambda: em_kline("0.399001", get=get),
+    jobs = {"CSI300": lambda: kline(["1.000300"], get=get), "CSI1000": lambda: kline(["1.000852"], get=get),
+            "SH": lambda: kline(["1.000001"], get=get), "SZ": lambda: kline(["0.399001"], get=get),
             "MARGIN": lambda: em_margin(get=get), "SNAP": lambda: cn_snapshot(get=get)}
     data, errors = _fetch_all(jobs)
     if "CSI300" not in data:

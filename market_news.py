@@ -20,11 +20,11 @@ Each run is stored (data/sentiment.sqlite, table market_news_daily) so past days
 from __future__ import annotations
 
 import email.utils
-import hashlib
 import json
 import math
 import re
 import sqlite3
+import threading
 import time
 import xml.etree.ElementTree as ET
 from datetime import datetime, timedelta, timezone
@@ -213,13 +213,41 @@ def _clip(value, lo, hi):
     return None if x != x else max(lo, min(hi, x))
 
 
-def rank_llm(cands: list[dict], cfg: dict, now: float, chat_fn=ns.chat) -> tuple[list[dict], dict]:
+# v2.9: one LLM attempt of at most LLM_TIMEOUT s plus LLM_RETRIES retry, LLM_BUDGET s in all. Before, a slow gateway
+# held the market-news request for up to 5 × 150 s; the heuristic list is now published first, so the panel never waits.
+LLM_TIMEOUT = 170     # one read may take this long (the ranking prompt is large; 2026-12-17 x-test-1 needed > 120 s)
+LLM_RETRIES = 1
+LLM_BUDGET = 360      # hard wall-clock cap: socket timeouts apply per read, so a trickling reply could run longer
+
+
+def _with_deadline(fn, seconds: float):
+    """Run fn() in a daemon thread and give up waiting after ``seconds`` (the thread ends on its own socket timeout)."""
+    box: dict = {}
+
+    def run():
+        try:
+            box["value"] = fn()
+        except BaseException as exc:  # noqa: BLE001 - re-raised in the caller's thread
+            box["error"] = exc
+    worker = threading.Thread(target=run, name="market-news-llm", daemon=True)
+    worker.start()
+    worker.join(seconds)
+    if worker.is_alive():
+        raise ns.LLMError(f"SoCLaaS 超过 {int(seconds)} 秒没有返回，先按热度排序（稍后自动重试）")
+    if "error" in box:
+        raise box["error"]
+    return box["value"]
+
+
+def rank_llm(cands: list[dict], cfg: dict, now: float, chat_fn=ns.chat, *, timeout: float = LLM_TIMEOUT,
+             retries: int = LLM_RETRIES) -> tuple[list[dict], dict]:
     lines = [{"id": c["id"], "t": c["title"], "s": "/".join(c["outlets"][:3]), "h": round((now - c["published"]) / 3600, 1), "c": c["coverage"],
               **({"d": c["summary"][:90]} if c.get("summary") else {})} for c in cands]
     prompt = USER_TEMPLATE.format(now=datetime.fromtimestamp(now, SGT).strftime("%Y-%m-%d %H:%M"), n=len(cands), top=TOP_N + 2,
                                   categories="、".join(CATEGORIES), regions="、".join(REGIONS),
                                   news="\n".join(json.dumps(x, ensure_ascii=False) for x in lines))
-    text = chat_fn([{"role": "system", "content": SYSTEM_PROMPT}, {"role": "user", "content": prompt}], cfg, timeout=150)
+    text = chat_fn([{"role": "system", "content": SYSTEM_PROMPT}, {"role": "user", "content": prompt}], cfg,
+                   timeout=timeout, max_retries=retries)
     try:
         data = ns.parse_json_block(text)
     except (json.JSONDecodeError, TypeError) as exc:
@@ -295,7 +323,10 @@ def store(result: dict, db_path=None) -> None:
         con.close()
 
 
-def compute_market_news(*, cfg: dict | None = None, now: float | None = None, http_get=None, chat_fn=ns.chat, db_path=None) -> dict:
+def compute_market_news(*, cfg: dict | None = None, now: float | None = None, http_get=None, chat_fn=ns.chat, db_path=None,
+                        publish=None) -> dict:
+    """Collect feeds, de-duplicate, rank. ``publish(result)`` (v2.9) receives the heuristic top-10 as soon as the
+    feeds are in, before the slow LLM ranking, so the dashboard can show today's news within seconds."""
     now = now or time.time()
     cfg = cfg or ns.load_config()
     items, errors = collect(now, http_get)
@@ -308,8 +339,11 @@ def compute_market_news(*, cfg: dict | None = None, now: float | None = None, ht
         return result
     top, overview, status = [], {}, "heuristic"
     if ns.is_configured(cfg):
+        if publish:
+            interim = [dict(t, rank=i) for i, t in enumerate(heuristic_top(cands), 1)]
+            publish({**result, "status": "heuristic", "llmPending": True, "top": interim, "overview": {}, "sentiment": aggregate(interim)})
         try:
-            top, overview = rank_llm(cands, cfg, now, chat_fn)
+            top, overview = _with_deadline(lambda: rank_llm(cands, cfg, now, chat_fn), LLM_BUDGET)
             status = "ok" if len(top) >= min(TOP_N, len(cands)) * 0.7 else "partial"
             if len(top) < TOP_N:  # top up with the strongest remaining heuristic picks that are not the same story
                 used = {i for t in top for i in t["ids"]}

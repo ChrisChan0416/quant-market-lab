@@ -159,19 +159,32 @@
     setStatus(`份额截至 ${d.latestDate}${(d.errors || []).length ? ' · 部分数据缺失' : ''}`, Boolean((d.errors || []).length));
   }
 
+  // v2.9: the server answers from a background job — 202 + pending while the first run goes, cache.refreshing while
+  // an update runs behind the data shown; both are polled until the new result lands.
+  let pollTimer = null; let polls = 0;
+  function schedule(ms) { clearTimeout(pollTimer); if (polls >= 40) return; polls += 1; pollTimer = setTimeout(() => load(), ms); }
   async function load(refresh = false) {
     if (state.loading) return; state.loading = true;
+    if (refresh) polls = 0;
+    clearTimeout(pollTimer);
     setStatus(state.data ? '刷新中' : '读取中');
-    if (!state.data) $('#fpKpis').innerHTML = '<div class="valuation-empty">正在读取上交所 / 深交所 ETF 份额与沪深300 流通市值…首次需要回补 2023 年以来的历史，约 30–60 秒，之后几秒内完成。</div>';
+    if (!state.data) $('#fpKpis').innerHTML = '<div class="valuation-empty">正在读取上交所 / 深交所 ETF 份额与沪深300 流通市值…首次需要回补 2023 年以来的历史，约 30–60 秒；之后打开会先显示上次结果。</div>';
+    const ctl = new AbortController(); const timer = setTimeout(() => ctl.abort(), 45000);
     try {
-      const response = await fetch(`/api/etf-footprint${refresh ? '?refresh=1' : ''}`);
+      const response = await fetch(`/api/etf-footprint${refresh ? '?refresh=1' : ''}`, { signal: ctl.signal });
       const json = await response.json();
+      if (response.status === 202 && json.pending) {
+        setStatus(`计算中${json.cache?.runningFor ? ` ${json.cache.runningFor} 秒` : ''}`); schedule(5000); return;
+      }
       if (!response.ok || json.error) throw new Error(json.detail || json.error || `HTTP ${response.status}`);
       state.data = json; render();
+      if (json.cache?.refreshing) { $('#fpStatus').textContent += ' · 更新中'; schedule(8000); } else polls = 0;
     } catch (error) {
-      setStatus('接口错误', true);
-      if (!state.data) $('#fpKpis').innerHTML = `<div class="valuation-empty">国家队持仓代理暂不可用：${esc(error.message)}。请确认已用新版 server.py 重启 QuantScope，稍后点“刷新”重试。</div>`;
-    } finally { state.loading = false; }
+      const msg = error.name === 'AbortError' ? '服务器 45 秒没有响应' : error.message;
+      setStatus(state.data ? '刷新失败 · 显示上次结果' : '接口错误', true);
+      if (!state.data) $('#fpKpis').innerHTML = `<div class="valuation-empty">国家队持仓代理暂不可用：${esc(msg)}。稍后会自动重试，也可以点“刷新”。</div>`;
+      schedule(20000);
+    } finally { clearTimeout(timer); state.loading = false; }
   }
 
   function init() {

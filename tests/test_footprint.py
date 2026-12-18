@@ -2,7 +2,7 @@
 import json
 import sys
 import tempfile
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -30,7 +30,12 @@ assert fp.report_shares("159919", get=lambda url, **kw: f10.encode()) == [("2025
 kl = {"data": {"klines": ["2026-11-13,4016.29", "2026-11-16,3979.80", "bad"]}}
 assert fp.kline_closes("1.000300", "2026-11-01", get=lambda url, **kw: json.dumps(kl).encode()) == {"2026-11-13": 4016.29, "2026-11-16": 3979.80}
 snap = {"data": {"f43": 397980, "f117": 48101465748396.48}}
-assert fp.index_snapshot(get=lambda url, **kw: json.dumps(snap).encode()) == (48101465748396.48, 3979.80)
+assert fp.index_snapshot(get=lambda url, **kw: json.dumps(snap).encode()) == (48101465748396.48, 3979.80, None)
+# Tencent first (v2.7): float cap field [44] is in 亿元, quote date from field [30]
+tq = ["1", "沪深300", "000300", "4003.05", "4059.93"] + ["0"] * 25 + ["20261204143036"] + ["0"] * 4 + ["4003.05/168561099/453888265254"] + ["0"] * 8 + ["483143.52", "509104.61"]
+tx = {"code": 0, "data": {"sh000300": {"day": [["2026-12-04", "4085.97", "4003.05", "4085.97", "3997.68", "168561099"]], "qt": {"sh000300": tq}}}}
+both = lambda url, **kw: json.dumps(tx if "gtimg" in url else snap).encode()
+assert fp.index_snapshot(get=both) == (483143.52e8, 4003.05, "2026-12-04")
 
 # ------------------------------------------------------------------ sampling, interpolation, scaling
 trading = [(date(2026, 1, 1) + timedelta(days=i)).isoformat() for i in range(300) if (date(2026, 1, 1) + timedelta(days=i)).weekday() < 5]
@@ -91,7 +96,8 @@ def fake_get(url, **kw):
 
 
 db = tempfile.mktemp(suffix=".sqlite")
-out = fp.compute_footprint(get=fake_get, db_path=db, start="2026-01-01")
+NOW_TS = datetime(2026, 10, 23, 9, tzinfo=timezone.utc).timestamp()
+out = fp.compute_footprint(get=fake_get, db_path=db, start="2026-01-01", now=NOW_TS)
 last = out["series"][-1]
 expected_aum = 3 * shares[days[-1]] * idx[days[-1]] * 0.001 + 50e8 * idx[days[-1]] * 0.001
 assert out["latestDate"] == days[-1] and abs(last["aum"] - expected_aum / 1e8) < 0.2, (last, expected_aum / 1e8)
@@ -99,8 +105,11 @@ assert abs(out["ratio"] - 100 * expected_aum / 40e12) < 1e-3
 assert out["net"]["w4"] > 0 and out["percentile"] > 90 and not out["errors"], out["errors"]
 assert [e["code"] for e in out["etfs"]] == ["510300", "510310", "510330", "159919"]
 assert abs(sum(e["weight"] for e in out["etfs"]) - 1) < 1e-3
+# v2.8 period panel inputs: CSI 300 level and per-ETF shares (亿份) on every series point
+assert abs(last["idx"] - idx[days[-1]]) < 0.01 and set(last["sh"]) == {"510300", "510310", "510330", "159919"}
+assert abs(last["sh"]["510300"] - shares[days[-1]] / 1e8) < 0.01, last["sh"]
 calls = []
-out2 = fp.compute_footprint(get=lambda url, **kw: (calls.append(url), fake_get(url))[1], db_path=db, start="2026-01-01")
+out2 = fp.compute_footprint(get=lambda url, **kw: (calls.append(url), fake_get(url))[1], db_path=db, start="2026-01-01", now=NOW_TS)
 assert not [u for u in calls if "query.sse" in u and "STAT_DATE=2026-0" in u], "SSE history must come from the cache"
 assert out2["ratio"] == out["ratio"]
 print("etf footprint tests passed")

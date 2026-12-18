@@ -60,7 +60,7 @@
 
         <div class="side-footer">
           <div class="live-pill"><span class="live-dot"></span> LOCAL MODEL ONLINE</div>
-          <div class="side-footer-copy">Multi-factor quant v2.1<br />Data: Yahoo Finance · LLM: SoCLaaS</div>
+          <div class="side-footer-copy">QuantScope v2.9<br />Data: Yahoo · 腾讯 · 新浪 · SEC · LLM: SoCLaaS</div>
         </div>
       </aside>
 
@@ -68,7 +68,8 @@
         <header class="topbar">
           <div class="breadcrumb"><span>量化驾驶舱</span><i>/</i><strong>市场监控</strong></div>
           <div class="topbar-actions">
-            <span class="data-source"><span class="source-dot"></span> Yahoo Finance <em id="dataMode">LIVE</em></span>
+            <button type="button" class="data-source" id="sourceButton" aria-haspopup="dialog" aria-expanded="false" title="查看各数据源状态"><span class="source-dot" id="sourceDot"></span> 数据源 <em id="dataMode">LIVE</em></button>
+            <div class="source-pop" id="sourcePop" role="dialog" aria-label="数据源状态" hidden></div>
             <span class="updated-at" id="updatedAt">等待更新</span>
             <button class="snap-button" id="snapshotButton" type="button" title="把当前标的的当日量化分析截成一张长图（PNG）"><span class="snap-icon">⤓</span>截长图</button>
             <button class="icon-button" id="refreshButton" title="刷新行情" aria-label="刷新行情"><span class="refresh-symbol">↻</span></button>
@@ -83,7 +84,7 @@
           </div>
           <form class="search-box" id="searchForm">
             <div class="search-icon">⌕</div>
-            <input id="symbolInput" autocomplete="off" value="AAPL" placeholder="输入代码，如 AAPL、0700.HK" aria-label="输入股票代码" />
+            <input id="symbolInput" autocomplete="off" value="AAPL" placeholder="代码或名称，如 AAPL、700、茅台、DBS" aria-label="输入股票代码" />
             <button type="submit">开始分析 <span>→</span></button>
           </form>
         </section>
@@ -150,7 +151,7 @@
           <div class="global-asset-grid" id="globalAssetGrid">
             <div class="asset-skeleton"></div><div class="asset-skeleton"></div><div class="asset-skeleton"></div><div class="asset-skeleton"></div><div class="asset-skeleton"></div>
           </div>
-          <div class="global-assets-note">伦敦金为 LBMA Gold Price AM 日线代理；纽约金为 COMEX 黄金期货；原油同时跟踪 WTI 与布伦特。行情可能延迟。</div>
+          <div class="global-assets-note">伦敦金为 XAU/USD 现货（新浪财经日线，LBMA 官网数据已无法程序读取）；纽约金为 COMEX 黄金期货；原油同时跟踪 WTI 与布伦特。行情可能延迟。</div>
         </section>
 
         <section class="panel china-indices-panel">
@@ -257,6 +258,60 @@
           </article>
         </section>
 
+
+        <section class="panel period-panel" id="periodPanel">
+          <div class="panel-topline"><span>区间分析 / PERIOD ANALYTICS</span><span class="fp-actions"><span class="plan-tag" id="periodStatus">等待数据</span><button type="button" class="ghost-btn" id="periodExport" title="把区间内每个数据点导出为 CSV（Excel 可直接打开）">⇩ 导出 CSV</button></span></div>
+          <div class="pd-controls">
+            <label class="pd-field pd-target"><span>标的</span><select id="periodTarget">
+              <optgroup label="行情"><option value="current">当前分析标的</option><option value="symbol">输入其他代码…</option></optgroup>
+              <optgroup label="国家队持仓代理"><option value="fp:r">占沪深300 流通市值比例</option><option value="fp:aum">四只沪深300 ETF 合计规模</option><option value="fp:sh:510300">510300 华泰柏瑞 · 份额</option><option value="fp:sh:510310">510310 易方达 · 份额</option><option value="fp:sh:510330">510330 华夏 · 份额</option><option value="fp:sh:159919">159919 嘉实 · 份额</option></optgroup>
+              <optgroup label="市场情绪"><option value="mood:US">美股情绪综合值</option><option value="mood:HK">港股情绪综合值</option><option value="mood:CN">A股情绪综合值</option></optgroup>
+            </select></label>
+            <span class="pd-field pd-symbol" id="periodSymbolWrap" hidden><span>代码</span><span class="pd-inline"><input id="periodSymbolInput" placeholder="如 600519、0700.HK、BTC-USD" autocomplete="off" spellcheck="false"><button type="button" class="primary-btn" id="periodSymbolGo">查看</button></span></span>
+            <div class="pd-field"><span>区间</span><div class="range-tabs pd-range" id="periodRange"><button type="button" data-range="7d">7天</button><button type="button" class="active" data-range="1m">1个月</button><button type="button" data-range="3m">3个月</button><button type="button" data-range="ytd">今年</button><button type="button" data-range="1y">1年</button><button type="button" data-range="custom">自定义</button></div></div>
+            <span class="pd-field pd-custom" id="periodCustom" hidden><span>自定义日期（含首尾两天）</span><span class="pd-inline"><input type="date" id="periodFrom" aria-label="开始日期"><em>至</em><input type="date" id="periodTo" aria-label="结束日期"><button type="button" class="primary-btn" id="periodApply">应用</button></span></span>
+            <label class="pd-field"><span>粒度</span><select id="periodGran"><option value="auto">自动（≤10 天用 60 分钟）</option><option value="1d">日线</option><option value="60m">60 分钟</option><option value="30m">30 分钟</option></select></label>
+            <label class="pd-field"><span>基准</span><select id="periodBench"><option value="auto">自动（按市场）</option><option value="000300.SS">沪深300</option><option value="^HSI">恒生指数</option><option value="^GSPC">S&amp;P 500</option><option value="^IXIC">纳斯达克</option><option value="none">不对比</option></select></label>
+          </div>
+          <div class="pd-summary" id="periodSummary"></div>
+          <div class="fp-kpis" id="periodKpis"><div class="valuation-empty">等待当前标的行情…</div></div>
+          <div class="pd-body" id="periodBody" hidden>
+            <div class="fp-chart-title">区间走势（虚线 = 起点）</div>
+            <div class="fp-chart" id="periodMain"></div>
+            <div class="pd-subhead"><div class="range-tabs" id="periodSubTabs"><button type="button" class="active" data-sub="bars">逐期涨跌</button><button type="button" data-sub="dd">回撤</button><button type="button" data-sub="rel">相对基准</button></div><div class="pd-legend" id="periodLegend"></div></div>
+            <div class="fp-chart" id="periodSub"></div>
+            <div id="periodBuckets"></div>
+            <div class="sub-title">区间量化指标</div>
+            <div class="kv-grid pd-grid" id="periodGrid"></div>
+            <div class="valuation-note" id="periodNote"></div>
+          </div>
+        </section>
+
+        <section class="panel compare-panel" id="comparePanel">
+          <div class="panel-topline"><span>多标的对比 / COMPARE</span><span class="fp-actions"><span class="plan-tag" id="compareStatus">等待数据</span><button type="button" class="ghost-btn" id="compareExport" title="把起点 = 100 的走势导出为 CSV（Excel 可直接打开）">⇩ 导出 CSV</button></span></div>
+          <div class="cmp-controls">
+            <div class="cmp-chips" id="compareChips" aria-label="对比标的（点击设为基准）"></div>
+            <span class="pd-inline cmp-add"><input id="compareInput" placeholder="加代码：MSFT、600519、GC=F…" autocomplete="off" spellcheck="false" aria-label="添加对比标的"><button type="button" class="primary-btn" id="compareAdd">添加</button></span>
+            <button type="button" class="ghost-btn" id="compareCurrent">+ 当前标的</button>
+            <button type="button" class="ghost-btn" id="compareWatch">用自选列表</button>
+            <div class="range-tabs pd-range" id="compareRange"></div>
+          </div>
+          <div class="valuation-empty" id="compareEmpty">等待当前标的行情…</div>
+          <div class="pd-body" id="compareBody" hidden>
+            <div class="pd-summary cmp-summary" id="compareSummary"></div>
+            <div class="pd-legend cmp-legend" id="compareLegend"></div>
+            <div class="fp-chart" id="compareChart"></div>
+            <div class="sub-title">区间表现与风险 · 点击上方标签可设为基准</div>
+            <div class="cmp-scroll" id="compareTable"></div>
+            <div class="cmp-grid">
+              <div><div class="sub-title">相关系数矩阵（共同交易日的日收益）</div><div class="cmp-scroll" id="compareCorr"></div></div>
+              <div><div class="sub-title">风险—收益与有效前沿（年化，◆ = 组合）</div><div class="fp-chart" id="compareScatter"></div></div>
+            </div>
+            <div class="sub-title">组合：等权 / 最小方差 / 最大夏普（只做多）</div>
+            <div class="cmp-scroll" id="comparePortfolio"></div>
+            <div class="valuation-note" id="compareNote"></div>
+          </div>
+        </section>
 
         <section class="panel valuation-panel" id="valuationPanel">
           <div class="panel-topline"><span>估值中心 / VALUATION LAB</span><span class="plan-tag" id="valuationStatus">等待数据</span></div>
@@ -412,6 +467,9 @@
     <script src="sentiment.js"></script>
     <script src="market.js"></script>
     <script src="footprint.js"></script>
+    <script src="period.js"></script>
+    <script src="compare.js"></script>
+    <script src="status.js"></script>
     <script src="snapshot.js"></script>
     <script src="app.js"></script>
   </body>
